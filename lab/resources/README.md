@@ -6,6 +6,8 @@ Independent Go proof of concept based on `origin/main` at [a366560](https://gith
 
 Requirements: Linux amd64, Go 1.24+, `getconf` (libc tools), `unshare` (util-linux), readable `/proc`, and permitted unprivileged user/mount/PID namespaces. `/sys/dev/block` enables direct filesystem-to-device mapping. No Go dependencies are downloaded. Tested with Go 1.24.4 and Linux 6.1 in this separate orb. Unsupported namespace/mount permissions fail closed; there is no unsandboxed load fallback. Do not weaken a shared host's security policy just to run the lab.
 
+The supported E2E environment is currently this Linux orb with permitted namespaces and disk-backed scratch. Ubuntu hosts enforcing `kernel.apparmor_restrict_unprivileged_userns=1` may refuse `unshare` mounts; the plant's `bwrap-userns-restrict` profile does not cover this launcher. That environment needs a separately reviewed launcher/profile and validation before claiming E2E support. Unit tests require no namespaces. E2E also uses `mount` to create a private tmpfs regression fixture.
+
 From the repository root:
 
 ```sh
@@ -16,6 +18,16 @@ jq '.[] | {case: .harness_scenario, metrics: .diagnostic.derived, findings: .dia
 ```
 
 `run --case cpu` selects one case. Available cases: `healthy`, `cpu`, `memory`, `io`, `disk-full`, `ambiguous`. Duration is constrained to 3–8 seconds per observation window; `all` runs sequentially. Exit zero means collection completed, **not** healthy or an intended stimulus necessarily observed. Exit nonzero means invalid invocation, cancellation or harness/setup failure. On failure the current CLI does not emit a partial suite report; run cases individually to retain successful earlier outputs. Output files and the binary are ignored by Git.
+
+The `io` case refuses tmpfs/ramfs scratch before opening a load file: memory-backed writes cannot demonstrate storage activity. If `/tmp` is memory-backed, set `TMPDIR` to an existing disk-backed directory for both the harness and E2E tests. For example, if this checkout is disk-backed, run from the repository root:
+
+```sh
+mkdir -p lab/resources/results/scratch
+TMPDIR="$PWD/lab/resources/results/scratch" lab/resources/resource-lab run --case all --duration 4s
+TMPDIR="$PWD/lab/resources/results/scratch" RESOURCE_LAB_E2E=1 go -C lab/resources test -race -count=1 -v ./...
+```
+
+The measured orb's `/tmp` is disk-backed. Rejecting known memory-backed filesystems does not guarantee physical-device attribution or saturation on every other filesystem; use the diagnostic observations to check the actual result. The disk-full case still creates its own private tiny tmpfs regardless of the scratch parent.
 
 Use the read-only diagnostic on an independently selected process and filesystem:
 
@@ -42,7 +54,7 @@ The CPU, RSS and I/O stimuli intentionally stop short of exhausting the host. Hi
 
 ## Limits and cleanup
 
-- One sequential load worker; per-UID advisory lock in the caller's `TMPDIR` prevents concurrent invocations sharing that directory. It is not a cross-user or adversarial admission policy; deliberately changing `TMPDIR` creates another lock scope.
+- One sequential load worker; per-UID advisory lock in the caller's `TMPDIR` prevents concurrent invocations sharing that directory. The lock refuses symlinks with `O_NOFOLLOW`. It is not a cross-user or adversarial admission policy; deliberately changing `TMPDIR` creates another lock scope.
 - Each worker sets hard kernel limits: 2 GiB virtual address space (`RLIMIT_AS`), `ceil(window)+2` CPU seconds, 8 MiB maximum individual file size, 32 descriptors, and zero core-dump size. Go needs a large virtual reservation; **2 GiB is not an RSS limit**. The touched load payload is at most 64 MiB plus small buffers/runtime. The 96 MiB Go GC target is soft, not a cgroup memory guarantee.
 - `GOMAXPROCS=1` bounds Go execution parallelism, not thread count or host affinity. CPU seconds cover the worker's threads. CPU/memory/IO host budgets are not delegated cgroups.
 - I/O pacing sleeps at least 62.5 ms after each write/sync: at most 16 MiB/s after the initial 1 MiB write, and never more than 8 MiB file extent. Setup requires at least 64 MiB free. This is application pacing, not a kernel block-I/O quota; other processes' activity remains independent.
@@ -81,7 +93,7 @@ The E2E test builds a normal, non-race-instrumented load executable: the race ru
 
 The repository's existing GitHub workflow runs the plant lab, not this independent Go module. Run the commands above to verify resources; a green plant workflow does not establish that resource tests ran. CI wiring is outside this directory's ownership in this increment.
 
-The suite checks real hard-limit values, concurrent-run refusal, SIGTERM and SIGKILL parent death, empty/no scratch payload after cancellation, the outer deadline with a SIGSTOP-frozen coordinator, full tmpfs type/size, ordinary-filesystem fill refusal, and read-only diagnosis of nonexistent scope. Counterexample fixtures independently separate process/host CPU, growth/stable RSS/headroom, capacity/IO/device activity, reserved blocks, inodes and missing sources. No test starts the plant demo.
+The suite checks real hard-limit values, concurrent-run refusal, symlink-lock refusal, I/O refusal on a real private tmpfs, SIGTERM and SIGKILL parent death, empty/no scratch payload after cancellation, the outer deadline with a SIGSTOP-frozen coordinator, full tmpfs type/size, ordinary-filesystem fill refusal, and read-only diagnosis of nonexistent scope. Counterexample fixtures independently separate process/host CPU, growth/stable RSS/headroom, capacity/IO/device activity, reserved blocks, inodes and missing sources. No test starts the plant demo.
 
 ## Measured in this separate orb — 16 November 2026
 

@@ -30,6 +30,34 @@ func TestHarnessCLI(t *testing.T) {
 		cmd.Env = append(os.Environ(), "TMPDIR="+scratch)
 		return cmd
 	}
+	t.Run("io refuses memory backed scratch", func(t *testing.T) {
+		// Create a real tmpfs without assuming that the host mounts /tmp or /dev/shm that way.
+		cmd := exec.Command("unshare", "--user", "--map-root-user", "--mount", "--fork", "--kill-child=SIGKILL", "sh", "-eu", "-c",
+			`mount -t tmpfs -o size=128m tmpfs "$1"; TMPDIR="$1" "$2" run --case io --duration 3s`, "tmpfs-test", scratch, bin)
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "I/O experiment refuses memory-backed scratch") {
+			t.Fatalf("expected explicit tmpfs refusal, got %v: %s", err, out)
+		}
+	})
+	t.Run("lock refuses symlink", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "target")
+		if err := os.WriteFile(target, []byte("untouched"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		lock := filepath.Join(dir, "resource-lab-"+strconv.Itoa(os.Getuid())+".lock")
+		if err := os.Symlink(target, lock); err != nil {
+			t.Fatal(err)
+		}
+		cmd := command("run", "--case", "healthy", "--duration", "3s")
+		cmd.Env = append(os.Environ(), "TMPDIR="+dir)
+		if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "too many levels of symbolic links") {
+			t.Fatalf("expected symlink refusal, got %v: %s", err, out)
+		}
+		if data, err := os.ReadFile(target); err != nil || string(data) != "untouched" {
+			t.Fatalf("lock target modified: %q, %v", data, err)
+		}
+	})
 	t.Run("all scenarios", func(t *testing.T) {
 		out, err := command("run", "--case", "all", "--duration", "3s").CombinedOutput()
 		if err != nil {

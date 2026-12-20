@@ -50,7 +50,7 @@ func runHarness(ctx context.Context, name string, duration time.Duration) ([]Exp
 		selected = []string{name}
 	}
 	// A per-UID advisory lock prevents this harness from multiplying its budgets.
-	lock, err := os.OpenFile(filepath.Join(os.TempDir(), "resource-lab-"+strconv.Itoa(os.Getuid())+".lock"), os.O_CREATE|os.O_RDWR, 0600)
+	lock, err := os.OpenFile(filepath.Join(os.TempDir(), "resource-lab-"+strconv.Itoa(os.Getuid())+".lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return nil, err
 	}
@@ -205,6 +205,9 @@ func load(ctx context.Context, name, path string, duration time.Duration) error 
 		var fs syscall.Statfs_t
 		if err := syscall.Statfs(path, &fs); err != nil {
 			return err
+		}
+		if fs.Type == tmpfsMagic || fs.Type == 0x858458f6 { // RAMFS_MAGIC
+			return fmt.Errorf("I/O experiment refuses memory-backed scratch; set TMPDIR to an existing disk-backed directory")
 		}
 		if fs.Bavail*uint64(fs.Bsize) < 64*mib {
 			return fmt.Errorf("I/O experiment requires at least 64 MiB available; writes remain capped at 8 MiB")
