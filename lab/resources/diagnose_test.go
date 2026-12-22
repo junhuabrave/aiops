@@ -115,7 +115,7 @@ func TestReportDistinguishesResourceScopes(t *testing.T) {
 }
 
 func TestMissingResetAndChangedEvidenceNeverBecomesHealthy(t *testing.T) {
-	for _, kind := range []string{"missing process", "middle generation", "counter reset", "missing io", "io reset", "missing host", "iowait reset", "missing memory", "mount changed", "device reset", "missing psi"} {
+	for _, kind := range []string{"missing process", "middle generation", "counter reset", "missing io", "io reset", "missing host", "iowait reset", "missing memory", "mount changed", "device reset"} {
 		t.Run(kind, func(t *testing.T) {
 			r := baseline()
 			switch kind {
@@ -140,8 +140,6 @@ func TestMissingResetAndChangedEvidenceNeverBecomesHealthy(t *testing.T) {
 				r.Samples[2].Filesystem.DeviceID++
 			case "device reset":
 				r.Samples[2].Disk.BusyMillis = 100
-			case "missing psi":
-				delete(r.Samples[2].Pressure, "cpu")
 			}
 			assess(&r)
 			if !reflect.DeepEqual(codes(r), []string{"visibility_limited"}) {
@@ -153,6 +151,47 @@ func TestMissingResetAndChangedEvidenceNeverBecomesHealthy(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestOptionalPressureDoesNotBlockSupportedFindings(t *testing.T) {
+	for _, pressure := range []string{"missing", "reset"} {
+		for _, process := range []string{"idle", "busy", "missing"} {
+			t.Run(pressure+" PSI with "+process+" process", func(t *testing.T) {
+				r := baseline()
+				for i := range r.Samples {
+					if pressure == "missing" {
+						r.Samples[i].Pressure = nil
+						r.Samples[i].Errors = []string{"psi cpu: unavailable", "psi memory: unavailable", "psi io: unavailable"}
+					} else if i == 2 {
+						r.Samples[i].Pressure = map[string]uint64{"cpu": 1000, "memory": 2000, "io": 3000}
+					}
+					if process == "busy" {
+						r.Samples[i].Process.CPUTicks += uint64(i) * 100
+					}
+				}
+				if process == "missing" {
+					r.Samples[2].Process = nil
+					r.Samples[2].Errors = append(r.Samples[2].Errors, "process stat: unavailable")
+				}
+				assess(&r)
+				want := map[string]string{"idle": "no_threshold_breach", "busy": "process_cpu_busy", "missing": "visibility_limited"}[process]
+				if !reflect.DeepEqual(codes(r), []string{want}) {
+					t.Fatalf("got %v, want %s", codes(r), want)
+				}
+				for _, kind := range []string{"cpu", "memory", "io"} {
+					if _, ok := r.Metrics[kind+"_psi_some_percent"]; ok {
+						t.Fatalf("unavailable %s PSI reported as a rate", kind)
+					}
+					if !strings.Contains(strings.Join(r.Limitations, "\n"), kind+" PSI unavailable or reset") {
+						t.Fatalf("missing optional-source limitation for %s", kind)
+					}
+				}
+				if pressure == "missing" && len(r.Samples[0].Errors) != 3 {
+					t.Fatal("raw optional-source errors were removed")
+				}
+			})
+		}
 	}
 }
 

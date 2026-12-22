@@ -1,6 +1,9 @@
 package main
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 func assess(r *Report) {
 	r.Metrics = map[string]float64{}
@@ -29,7 +32,11 @@ func assess(r *Report) {
 	visibility := []string{}
 	for i, s := range r.Samples {
 		for _, err := range s.Errors {
-			visibility = append(visibility, fmt.Sprintf("samples[%d]: %s", i, err))
+			// PSI is supplemental: no current diagnostic rule depends on it.
+			// Preserve its raw errors in samples; summarize availability below.
+			if !strings.HasPrefix(err, "psi ") {
+				visibility = append(visibility, fmt.Sprintf("samples[%d]: %s", i, err))
+			}
 		}
 		processOK = processOK && s.Process != nil && first.Process != nil && s.Process.StartTicks == first.Process.StartTicks
 		cpuOK = cpuOK && s.CPU != nil
@@ -65,7 +72,7 @@ func assess(r *Report) {
 		if valid {
 			r.Metrics[kind+"_psi_some_percent"] = float64(last.Pressure[kind]-first.Pressure[kind]) / (r.WindowSeconds * 1e4)
 		} else {
-			visibility = append(visibility, kind+" PSI unavailable or reset")
+			r.Limitations = append(r.Limitations, "Optional "+kind+" PSI unavailable or reset; pressure is unassessed, but no current diagnostic rule requires it.")
 		}
 	}
 	if processOK {

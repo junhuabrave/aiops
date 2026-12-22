@@ -79,8 +79,8 @@ func TestHarnessCLI(t *testing.T) {
 			if want != "" && !slices.Contains(codes(r), want) {
 				t.Fatalf("%s: stimulus not observed: %v", e.Scenario, codes(r))
 			}
-			if e.Scenario == "healthy" && (slices.Contains(codes(r), "process_cpu_busy") || slices.Contains(codes(r), "rss_growth")) {
-				t.Fatal(codes(r))
+			if e.Scenario == "healthy" && !slices.Equal(codes(r), []string{"no_threshold_breach"}) {
+				t.Fatalf("healthy control should have no threshold breach with optional PSI missing: %v", codes(r))
 			}
 			if e.Scenario == "ambiguous" && (!slices.Contains(codes(r), "resident_memory_observed") || slices.Contains(codes(r), "rss_growth")) {
 				t.Fatal(codes(r))
@@ -99,6 +99,58 @@ func TestHarnessCLI(t *testing.T) {
 				busy = fmt.Sprintf("%.2f%%", value)
 			}
 			t.Logf("%s: codes=%v cpu=%.1f%% host=%.1f%% RSS delta=%.1f MiB writes=%.2f MiB/s device=%q busy=%s", e.Scenario, codes(r), r.Metrics["process_cpu_percent_one_core"], r.Metrics["host_cpu_busy_percent"], r.Metrics["rss_growth_bytes"]/mib, r.Metrics["process_storage_write_bytes_per_second"]/mib, r.Device, busy)
+		}
+	})
+	t.Run("worker exit after readiness fails the experiment", func(t *testing.T) {
+		for _, signal := range []syscall.Signal{syscall.SIGKILL, syscall.SIGTERM} {
+			t.Run(signal.String(), func(t *testing.T) {
+				cmd := command("run", "--case", "io", "--duration", "8s")
+				var stdout, stderr bytes.Buffer
+				cmd.Stdout, cmd.Stderr = &stdout, &stderr
+				if err := cmd.Start(); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { cmd.Process.Kill() })
+				pids := waitForDescendants(t, cmd.Process.Pid, 3)
+				worker := pids[len(pids)-1]
+				// Storage writes occur only after the worker has announced readiness.
+				ready := false
+				until := time.Now().Add(2 * time.Second)
+				for time.Now().Before(until) {
+					io, err := keyValues(fmt.Sprintf("/proc/%d/io", worker))
+					if err == nil && io["write_bytes"] > 0 {
+						ready = true
+						break
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+				if !ready {
+					t.Fatal("worker did not produce storage writes")
+				}
+				started := time.Now()
+				if err := syscall.Kill(worker, signal); err != nil {
+					t.Fatal(err)
+				}
+				err := cmd.Wait()
+				if err == nil || stdout.Len() != 0 || !strings.Contains(stderr.String(), "load exited before observation completed") {
+					t.Fatalf("worker exit must fail without a success report: err=%v, stdout bytes=%d, stderr=%s", err, stdout.Len(), &stderr)
+				}
+				if signal == syscall.SIGKILL && !strings.Contains(stderr.String(), "signal: killed") {
+					t.Fatalf("worker exit status lost: %s", &stderr)
+				}
+				if time.Since(started) >= 2*time.Second {
+					t.Fatal("worker failure did not interrupt observation promptly")
+				}
+				entries, err := os.ReadDir(scratch)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, entry := range entries {
+					if entry.IsDir() {
+						t.Fatalf("worker failure leaked scratch directory %s", entry.Name())
+					}
+				}
+			})
 		}
 	})
 	t.Run("limits cancellation and parent death", func(t *testing.T) {

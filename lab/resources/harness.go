@@ -135,18 +135,46 @@ func sandbox(ctx context.Context, name, path string, duration time.Duration) err
 	if err := worker.Start(); err != nil {
 		return err
 	}
-	defer func() {
-		worker.Process.Kill()
-		worker.Wait()
-	}()
 	ready := bufio.NewReader(pipe)
 	line, err := ready.ReadString('\n')
 	if err != nil {
+		worker.Process.Kill()
+		worker.Wait()
 		return fmt.Errorf("load did not initialize: %w", err)
 	}
-	report, err := observe(deadline, worker.Process.Pid, path, "", duration)
+	observation, stopObserving := context.WithCancel(deadline)
+	defer stopObserving()
+	var waitErr error
+	exited := make(chan struct{})
+	go func() {
+		waitErr = worker.Wait()
+		close(exited)
+		stopObserving()
+	}()
+	defer func() {
+		worker.Process.Kill()
+		<-exited
+	}()
+	report, err := observe(observation, worker.Process.Pid, path, "", duration)
+	select {
+	case <-exited:
+		if waitErr != nil {
+			return fmt.Errorf("load exited before observation completed: %w", waitErr)
+		}
+		return fmt.Errorf("load exited before observation completed")
+	default:
+	}
 	if err != nil {
 		return err
+	}
+	// Normal cleanup requests a clean worker exit. Unexpected signals or I/O
+	// errors still fail the experiment, including a failure racing this request.
+	if err := worker.Process.Signal(syscall.SIGTERM); err != nil {
+		return fmt.Errorf("stopping load after observation: %w", err)
+	}
+	<-exited
+	if waitErr != nil {
+		return fmt.Errorf("load failed: %w", waitErr)
 	}
 	return writeJSON(Experiment{
 		Scenario:   name,

@@ -19,6 +19,8 @@ jq '.[] | {case: .harness_scenario, metrics: .diagnostic.derived, findings: .dia
 
 `run --case cpu` selects one case. Available cases: `healthy`, `cpu`, `memory`, `io`, `disk-full`, `ambiguous`. Duration is constrained to 3–8 seconds per observation window; `all` runs sequentially. Exit zero means collection completed, **not** healthy or an intended stimulus necessarily observed. Exit nonzero means invalid invocation, cancellation or harness/setup failure. On failure the current CLI does not emit a partial suite report; run cases individually to retain successful earlier outputs. Output files and the binary are ignored by Git.
 
+An unexpected worker exit during observation, even with exit status zero, fails the experiment and interrupts collection. Worker errors and nonzero exit status are retained in stderr; no success report is emitted. Normal end-of-window cleanup requests a clean worker exit and reaps it before publishing the report.
+
 The `io` case refuses tmpfs/ramfs scratch before opening a load file: memory-backed writes cannot demonstrate storage activity. If `/tmp` is memory-backed, set `TMPDIR` to an existing disk-backed directory for both the harness and E2E tests. For example, if this checkout is disk-backed, run from the repository root:
 
 ```sh
@@ -52,6 +54,8 @@ The diagnostic reads `/proc/PID/stat`, `/proc/PID/io`, `/proc/stat`, `/proc/memi
 
 The CPU, RSS and I/O stimuli intentionally stop short of exhausting the host. High host CPU, low memory headroom, high device busy time, inode exhaustion and reserved-block cases have deterministic counterexample tests, **not live destructive fault qualification**. A diagnostic must not turn a case name into a finding when the actual stimulus is too small to cross its thresholds.
 
+The loads and thresholds were developed together. E2E checks exercise wiring and safety; they do not measure diagnostic accuracy on independent workloads.
+
 ## Limits and cleanup
 
 - One sequential load worker; per-UID advisory lock in the caller's `TMPDIR` prevents concurrent invocations sharing that directory. The lock refuses symlinks with `O_NOFOLLOW`. It is not a cross-user or adversarial admission policy; deliberately changing `TMPDIR` creates another lock scope.
@@ -69,6 +73,10 @@ These are controls for trusted built-in experiments. The namespace is **not an u
 `diagnose` emits one report. `run` emits an array of experiment envelopes containing `harness_scenario`, `harness_limits`, `harness_setup`, `diagnostic` and `cleanup`. To connect a future evaluator, pass **only the `diagnostic` evidence**, never the harness envelope/ground truth.
 
 The diagnostic report has `schema_version: 1`, `mode: read_only_deterministic`, PID/path/device scope, tick frequency, measured window duration, five timestamped raw `samples`, derived metrics with units in their keys, `findings` with supporting values and suggested next checks, and `limitations`. Original observations stay in the report; the findings do not replace them. There is no remote worker API, persistence layer, authentication or signed evidence format in this increment.
+
+The intended consumers are developers and operators inspecting standalone JSON before worker integration. `Report` is not the specification's worker evidence envelope; integration needs evidence IDs, window/input provenance, a content checksum, enforced PID scope/access and read budgets.
+
+`visibility_limited` means evidence needed by a current diagnostic rule is missing, changed or invalid. PSI is optional because no current rule depends on it: unavailable/reset PSI stays in `limitations` and raw sample errors, and its derived rate is omitted. Missing PSI alone does not suppress `no_threshold_breach` or add `visibility_limited` to a supported symptom. Neither result establishes production health or rules out pressure outside the available evidence.
 
 Classification markers (lab heuristics, not production alert thresholds): process CPU ≥60% of one core; host aggregate busy ≥90%; interval CPU ≥60% and <20% in the same window marks variation; net RSS growth ≥16 MiB; stable RSS ≥48 MiB is merely a working-set observation; process accounted writes ≥1 MiB/s; host available memory or filesystem available space <10%; zero filesystem bytes/inodes reported separately; device busy ≥80%.
 
@@ -91,9 +99,9 @@ RESOURCE_LAB_E2E=1 go -C lab/resources test -race -count=1 -v ./...
 
 The E2E test builds a normal, non-race-instrumented load executable: the race runtime's large virtual reservation is incompatible with the load's address-space cap. The test/report logic still runs with the race detector. Namespace failures are test failures, not skipped tests, once E2E is enabled. Performance-starved hosts can fail the "stimulus not observed" checks; that is not a reason to fabricate a finding or remove limits.
 
-The repository's existing GitHub workflow runs the plant lab, not this independent Go module. Run the commands above to verify resources; a green plant workflow does not establish that resource tests ran. CI wiring is outside this directory's ownership in this increment.
+The GitHub workflow runs `go -C lab/resources test -race -count=1 ./...` inside its existing Debian container after dependency installation. `RESOURCE_LAB_E2E` remains unset, so hosted CI covers the resource unit tests, not the namespace-dependent E2E scenarios. Run the opt-in command above on a supported host for those scenarios and lifecycle checks.
 
-The suite checks real hard-limit values, concurrent-run refusal, symlink-lock refusal, I/O refusal on a real private tmpfs, SIGTERM and SIGKILL parent death, empty/no scratch payload after cancellation, the outer deadline with a SIGSTOP-frozen coordinator, full tmpfs type/size, ordinary-filesystem fill refusal, and read-only diagnosis of nonexistent scope. Counterexample fixtures independently separate process/host CPU, growth/stable RSS/headroom, capacity/IO/device activity, reserved blocks, inodes and missing sources. No test starts the plant demo.
+The suite checks real hard-limit values, concurrent-run refusal, symlink-lock refusal, I/O refusal on a real private tmpfs, clean and signaled worker exits during observation, normal cleanup, SIGTERM and SIGKILL parent death, empty/no scratch payload after cancellation, the outer deadline with a SIGSTOP-frozen coordinator, full tmpfs type/size, ordinary-filesystem fill refusal, and read-only diagnosis of nonexistent scope. Counterexample fixtures independently separate process/host CPU, growth/stable RSS/headroom, capacity/IO/device activity, reserved blocks, inodes, missing required sources and optional PSI. No test starts the plant demo.
 
 ## Measured in this separate orb — 16 November 2026
 
@@ -108,6 +116,6 @@ The suite checks real hard-limit values, concurrent-run refusal, symlink-lock re
 | Disk-full | Private tmpfs total 8,388,608 bytes, available/free 0; harness independently got ENOSPC; `filesystem_no_available_space`. Root filesystem was never filled. |
 | Ambiguous | CPU intervals about 1–101%; RSS stable at 66.52 MiB; `variable_cpu_activity` and `resident_memory_observed`, not a leak or sustained CPU finding. |
 
-PSI files are absent in this kernel, so **all six reports include `visibility_limited`**, including the healthy control. Missing pressure metrics are omitted, not zero. No live host-exhaustion, high-device-utilization or production-readiness claim follows from these results.
+PSI files are absent in this kernel. Current reports keep that absence in optional-source limitations and raw sample errors, without adding `visibility_limited` solely for missing PSI. Missing pressure metrics are omitted, not zero. No live host-exhaustion, high-device-utilization or production-readiness claim follows from these results.
 
 In the safety run, SIGTERM/SIGKILL stopped descendants in about 2.4/0.7 ms with no payload files left; stopped descendants can briefly remain as zombies pending the host's init reaper. Freezing the coordinator still ended the command at 8.01s via the outer kill deadline. These timings are measurements on this host, not service guarantees. `results/e2e.txt` retains the local test output and is ignored by Git. These measurements were collected before publication; no plant service or deployment was changed.
