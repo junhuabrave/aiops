@@ -38,6 +38,7 @@ jobs:
             --mount "type=bind,src=$(command -v uv),dst=/usr/local/bin/uv,readonly" \
             --workdir /workspace debian:13 bash -euc '
               bash lab/install.sh
+              go -C lab/resources test -race -count=1 ./...
               make -C lab build verify verify-ai
               uv run --locked --project lab/ai python lab/tests/smoke.py --ai-replay
             '
